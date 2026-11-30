@@ -95,6 +95,12 @@ namespace Stytch.net.Clients.Consumer
                 LifetimeValidator = request.LifetimeValidator,
             });
 
+            // Session JWTs share the project's signing keys, so a session JWT must not pass as an M2M token.
+            if (res.CustomClaims.ContainsKey(Utility.SessionClaimKey))
+            {
+                throw new StytchInvalidM2MTokenException("Token is a session JWT, not an M2M access token");
+            }
+
             var scopeClaim = (string)res.CustomClaims["scope"];
             var scopes = new List<string>((scopeClaim).Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries));
 
