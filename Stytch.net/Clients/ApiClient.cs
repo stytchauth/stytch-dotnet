@@ -3,6 +3,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Stytch.net.Models;
@@ -28,8 +29,6 @@ namespace Stytch.net.Clients
         protected readonly HttpClient _fraudClient;
         protected readonly ClientConfig _config;
         protected static readonly string SdkVersion = GetSdkVersion();
-        private readonly bool _shouldDisposeHttpClient;
-        private readonly bool _shouldDisposeFraudClient;
         private bool _disposed = false;
 
         public BaseClient(ClientConfig config)
@@ -55,65 +54,56 @@ namespace Stytch.net.Clients
                 }
             }
 
-            // Use provided HttpClient or create new one
-            if (config.HttpClient != null)
-            {
-                _httpClient = config.HttpClient;
-                _shouldDisposeHttpClient = false;
-
-                // Only set BaseAddress if not already set
-                if (_httpClient.BaseAddress == null)
-                {
-                    _httpClient.BaseAddress = new Uri(config.Environment);
-                }
-            }
-            else
-            {
-                _httpClient = new HttpClient { BaseAddress = new Uri(config.Environment) };
-                _shouldDisposeHttpClient = true;
-            }
-
-            // Use provided FraudHttpClient or create new one
-            if (config.FraudHttpClient != null)
-            {
-                _fraudClient = config.FraudHttpClient;
-                _shouldDisposeFraudClient = false;
-
-                // Only set BaseAddress if not already set
-                if (_fraudClient.BaseAddress == null)
-                {
-                    _fraudClient.BaseAddress = new Uri(config.FraudBaseUrl);
-                }
-            }
-            else
-            {
-                _fraudClient = new HttpClient { BaseAddress = new Uri(config.FraudBaseUrl) };
-                _shouldDisposeFraudClient = true;
-            }
+            var httpClient = ConfigureHttpClient(config.HttpClient, config.Environment);
+            var fraudClient = ConfigureHttpClient(config.FraudHttpClient, config.FraudBaseUrl);
 
             var authValue = Convert.ToBase64String(Encoding.ASCII.GetBytes($"{config.ProjectId}:{config.ProjectSecret}"));
+            AddDefaultHeaders(httpClient, authValue);
+            AddDefaultHeaders(fraudClient, authValue);
 
-            // Only set authorization header if not already set (to avoid overriding custom configuration)
-            if (_httpClient.DefaultRequestHeaders.Authorization == null)
+            _httpClient = WithPathValidation(httpClient, config.HttpClient == null);
+            _fraudClient = WithPathValidation(fraudClient, config.FraudHttpClient == null);
+        }
+
+        private static HttpClient ConfigureHttpClient(HttpClient provided, string baseUrl)
+        {
+            if (provided == null)
             {
-                _httpClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", authValue);
+                return new HttpClient(new PathValidatingHandler(new HttpClientHandler())) { BaseAddress = new Uri(baseUrl) };
             }
 
-            if (_fraudClient.DefaultRequestHeaders.Authorization == null)
+            // Only set BaseAddress if not already set
+            if (provided.BaseAddress == null)
             {
-                _fraudClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", authValue);
+                provided.BaseAddress = new Uri(baseUrl);
+            }
+            return provided;
+        }
+
+        private static void AddDefaultHeaders(HttpClient client, string authValue)
+        {
+            // Only set authorization header if not already set (to avoid overriding custom configuration)
+            if (client.DefaultRequestHeaders.Authorization == null)
+            {
+                client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", authValue);
             }
 
             // Only set User-Agent header if not already set
-            if (!_httpClient.DefaultRequestHeaders.UserAgent.Any())
+            if (!client.DefaultRequestHeaders.UserAgent.Any())
             {
-                _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd($"stytch-dotnet/{SdkVersion}");
+                client.DefaultRequestHeaders.UserAgent.ParseAdd($"stytch-dotnet/{SdkVersion}");
+            }
+        }
+
+        private static HttpClient WithPathValidation(HttpClient client, bool owned)
+        {
+            if (owned)
+            {
+                return client;
             }
 
-            if (!_fraudClient.DefaultRequestHeaders.UserAgent.Any())
-            {
-                _fraudClient.DefaultRequestHeaders.UserAgent.ParseAdd($"stytch-dotnet/{SdkVersion}");
-            }
+            var handler = new PathValidatingHandler(new HttpClientForwardingHandler(client));
+            return new HttpClient(handler) { BaseAddress = client.BaseAddress, Timeout = Timeout.InfiniteTimeSpan };
         }
 
         private static string GetSdkVersion()
@@ -129,16 +119,9 @@ namespace Stytch.net.Clients
             {
                 if (disposing)
                 {
-                    // Dispose managed resources only if we created them
-                    if (_shouldDisposeHttpClient)
-                    {
-                        _httpClient?.Dispose();
-                    }
-
-                    if (_shouldDisposeFraudClient)
-                    {
-                        _fraudClient?.Dispose();
-                    }
+                    // Provided clients are wrapped, not owned, so disposing these leaves them usable.
+                    _httpClient?.Dispose();
+                    _fraudClient?.Dispose();
                 }
 
                 _disposed = true;

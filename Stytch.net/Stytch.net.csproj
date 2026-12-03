@@ -8,7 +8,7 @@
 <PackageId>Stytch.net</PackageId>
 <AssemblyTitle>Stytch.net</AssemblyTitle>
 <AssemblyName>Stytch.net</AssemblyName>
-<Version>4.1.0</Version>
+<Version>4.1.1</Version>
 <Author>Stytch</Author>
 <Product>Stytch</Product>
 <PackageProjectUrl>https://github.com/stytchauth/stytch-dotnet</PackageProjectUrl>
@@ -24,6 +24,7 @@
 <PackageReference Include="System.Net.Http" Version="4.3.4" />
 <PackageReference Include="Microsoft.IdentityModel.Tokens" Version="8.1.2" />
 <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.1.2" />
+<InternalsVisibleTo Include="Stytch.net.Tests" />
 <None Include="..\README.md" Pack="true" PackagePath="\"/>
 <None Include="..\LICENSE.txt" Pack="true" PackagePath="\"/>
 </ItemGroup>
