@@ -524,17 +524,10 @@ namespace Stytch.net.Clients.B2B
             var memberSession = JsonConvert.DeserializeObject<MemberSessionJWTModel>(memberSessionJsonEl.GetRawText())
                 .ToMemberSession(memberId: res.Subject, organizationId: organizationModel.OrganizationId, organizationSlug: organizationModel.OrganizationSlug);
 
-            var customClaims = new JObject();
-            foreach (var claim in res.CustomClaims)
-            {
-                if (claim.Key != Utility.SessionClaimKey && claim.Key != Utility.OrganizationClaimKey)
-                {
-                    customClaims[claim.Key] = JToken.FromObject(claim.Value);
-                }
-            }
-
-            if (customClaims.HasValues)
-                memberSession.CustomClaims = customClaims;
+            memberSession.CustomClaims = Utility.ExtractCustomClaims(
+                request.SessionJwt,
+                Utility.SessionClaimKey,
+                Utility.OrganizationClaimKey);
 
             if (request.AuthorizationCheck != null)
             {

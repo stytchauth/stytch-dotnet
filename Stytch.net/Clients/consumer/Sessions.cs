@@ -377,6 +377,7 @@ namespace Stytch.net.Clients.Consumer
                     SessionId = SessionId,
                     UserId = userId,
                     AuthenticationFactors = AuthenticationFactors,
+                    Roles = Roles ?? new List<string>(),
                     StartedAt = StartedAt,
                     LastAccessedAt = LastAccessedAt,
                     ExpiresAt = ExpiresAt,
@@ -401,8 +402,10 @@ namespace Stytch.net.Clients.Consumer
             });
 
             var sessionJsonEl = (JsonElement)res.CustomClaims[Utility.SessionClaimKey];
-            return JsonConvert.DeserializeObject<SessionJWTModel>(sessionJsonEl.GetRawText())
+            var session = JsonConvert.DeserializeObject<SessionJWTModel>(sessionJsonEl.GetRawText())
                 .ToSession(userId: res.Subject);
+            session.CustomClaims = Utility.ExtractCustomClaims(request.SessionJwt, Utility.SessionClaimKey);
+            return session;
         }
         // ENDMANUAL(AuthenticateJWT)
 
