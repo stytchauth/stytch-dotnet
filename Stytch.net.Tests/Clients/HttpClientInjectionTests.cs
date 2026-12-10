@@ -143,7 +143,7 @@ public class HttpClientInjectionTests : IDisposable
     }
 
     [Fact]
-    public void BaseClient_CustomHttpClient_AddsRequiredHeaders()
+    public void BaseClient_CustomHttpClient_DoesNotAddHeaders()
     {
         // Arrange
         var customHttpClient = new HttpClient();
@@ -163,14 +163,12 @@ public class HttpClientInjectionTests : IDisposable
         var client = new Stytch.net.Clients.ConsumerClient(config);
         _disposables.Add(client);
 
-        // Assert - Check that SDK headers were added
-        Assert.NotNull(customHttpClient.DefaultRequestHeaders.Authorization);
-        Assert.Equal("Basic", customHttpClient.DefaultRequestHeaders.Authorization.Scheme);
-        Assert.True(customHttpClient.DefaultRequestHeaders.UserAgent.Any());
+        // Assert - SDK headers are sent per request, not set on the provided clients
+        Assert.Null(customHttpClient.DefaultRequestHeaders.Authorization);
+        Assert.False(customHttpClient.DefaultRequestHeaders.UserAgent.Any());
 
-        Assert.NotNull(customFraudClient.DefaultRequestHeaders.Authorization);
-        Assert.Equal("Basic", customFraudClient.DefaultRequestHeaders.Authorization.Scheme);
-        Assert.True(customFraudClient.DefaultRequestHeaders.UserAgent.Any());
+        Assert.Null(customFraudClient.DefaultRequestHeaders.Authorization);
+        Assert.False(customFraudClient.DefaultRequestHeaders.UserAgent.Any());
     }
 
     [Fact]
@@ -197,7 +195,7 @@ public class HttpClientInjectionTests : IDisposable
     }
 
     [Fact]
-    public void BaseClient_CustomHttpClientWithoutBaseAddress_SetsEnvironmentBaseAddress()
+    public void BaseClient_CustomHttpClientWithoutBaseAddress_LeavesBaseAddressUnset()
     {
         // Arrange
         var customHttpClient = new HttpClient();
@@ -216,8 +214,7 @@ public class HttpClientInjectionTests : IDisposable
         _disposables.Add(client);
 
         // Assert
-        Assert.NotNull(customHttpClient.BaseAddress);
-        Assert.Equal("https://test.stytch.com", customHttpClient.BaseAddress.ToString().TrimEnd('/'));
+        Assert.Null(customHttpClient.BaseAddress);
     }
 
     [Fact]

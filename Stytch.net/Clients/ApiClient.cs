@@ -1,6 +1,6 @@
 using System;
-using System.Linq;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -54,56 +54,32 @@ namespace Stytch.net.Clients
                 }
             }
 
-            var httpClient = ConfigureHttpClient(config.HttpClient, config.Environment);
-            var fraudClient = ConfigureHttpClient(config.FraudHttpClient, config.FraudBaseUrl);
-
             var authValue = Convert.ToBase64String(Encoding.ASCII.GetBytes($"{config.ProjectId}:{config.ProjectSecret}"));
-            AddDefaultHeaders(httpClient, authValue);
-            AddDefaultHeaders(fraudClient, authValue);
-
-            _httpClient = WithPathValidation(httpClient, config.HttpClient == null);
-            _fraudClient = WithPathValidation(fraudClient, config.FraudHttpClient == null);
+            _httpClient = CreateClient(config.HttpClient, config.Environment, authValue);
+            _fraudClient = CreateClient(config.FraudHttpClient, config.FraudBaseUrl, authValue);
         }
 
-        private static HttpClient ConfigureHttpClient(HttpClient provided, string baseUrl)
+        // A provided HttpClient is wrapped rather than configured, because it may be shared with
+        // other Stytch clients or with the caller's own requests.
+        private static HttpClient CreateClient(HttpClient provided, string baseUrl, string authValue)
         {
+            HttpClient client;
             if (provided == null)
             {
-                return new HttpClient(new PathValidatingHandler(new HttpClientHandler())) { BaseAddress = new Uri(baseUrl) };
+                client = new HttpClient(new PathValidatingHandler(new HttpClientHandler()));
             }
-
-            // Only set BaseAddress if not already set
-            if (provided.BaseAddress == null)
+            else
             {
-                provided.BaseAddress = new Uri(baseUrl);
-            }
-            return provided;
-        }
-
-        private static void AddDefaultHeaders(HttpClient client, string authValue)
-        {
-            // Only set authorization header if not already set (to avoid overriding custom configuration)
-            if (client.DefaultRequestHeaders.Authorization == null)
-            {
-                client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", authValue);
+                client = new HttpClient(new PathValidatingHandler(new HttpClientForwardingHandler(provided)))
+                {
+                    Timeout = Timeout.InfiniteTimeSpan
+                };
             }
 
-            // Only set User-Agent header if not already set
-            if (!client.DefaultRequestHeaders.UserAgent.Any())
-            {
-                client.DefaultRequestHeaders.UserAgent.ParseAdd($"stytch-dotnet/{SdkVersion}");
-            }
-        }
-
-        private static HttpClient WithPathValidation(HttpClient client, bool owned)
-        {
-            if (owned)
-            {
-                return client;
-            }
-
-            var handler = new PathValidatingHandler(new HttpClientForwardingHandler(client));
-            return new HttpClient(handler) { BaseAddress = client.BaseAddress, Timeout = Timeout.InfiniteTimeSpan };
+            client.BaseAddress = new Uri(baseUrl);
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", authValue);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd($"stytch-dotnet/{SdkVersion}");
+            return client;
         }
 
         private static string GetSdkVersion()
