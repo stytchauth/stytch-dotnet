@@ -2,10 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http;
-using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.IdentityModel.Tokens;
+using Newtonsoft.Json.Linq;
 using Stytch.net.Clients;
 using Stytch.net.Models;
 
@@ -44,7 +44,6 @@ namespace Stytch.net
         private static string[] _jwtClaimKeysToRemove =
         {
             "aud", "exp", "iat", "iss", "jti", "nbf", "sub",
-            ClaimTypes.NameIdentifier,
         };
 
         public class AuthenticateJwtResult
@@ -87,10 +86,18 @@ namespace Stytch.net
             };
 
             var tokenHandler = new JwtSecurityTokenHandler();
+            tokenHandler.MapInboundClaims = false;
             var result = await tokenHandler.ValidateTokenAsync(requestParams.Jwt, validationParameters);
             if (!result.IsValid)
             {
                 throw result.Exception;
+            }
+
+            if (!result.Claims.TryGetValue("sub", out object subjectClaim) ||
+                !(subjectClaim is string subject) ||
+                string.IsNullOrEmpty(subject))
+            {
+                throw new SecurityTokenException("JWT is missing a valid 'sub' claim.");
             }
 
             var customClaims = new Dictionary<string, object>(result.Claims);
@@ -100,21 +107,38 @@ namespace Stytch.net
                 customClaims.Remove(claim);
             }
 
-            string subject = null;
-            if (result.Claims.TryGetValue(ClaimTypes.NameIdentifier, out object subjectClaim))
-            {
-                subject = subjectClaim.ToString();
-            }
-            else if (result.Claims.TryGetValue("name", out object subClaim))
-            {
-                subject = subClaim.ToString();
-            }
-
             return new AuthenticateJwtResult()
             {
                 Subject = subject,
                 CustomClaims = customClaims
             };
+        }
+
+        internal static JObject ExtractCustomClaims(string jwt, params string[] excludedKeys)
+        {
+            var parts = jwt.Split('.');
+            if (parts.Length < 2)
+            {
+                return null;
+            }
+
+            var payloadJson = Base64UrlEncoder.Decode(parts[1]);
+            var customClaims = JObject.Parse(payloadJson);
+
+            foreach (var claim in _jwtClaimKeysToRemove)
+            {
+                customClaims.Remove(claim);
+            }
+
+            if (excludedKeys != null)
+            {
+                foreach (var key in excludedKeys)
+                {
+                    customClaims.Remove(key);
+                }
+            }
+
+            return customClaims.HasValues ? customClaims : null;
         }
 
         private static async Task<JsonWebKeySet> GetJwksFromUrl(HttpClient client, string jwksUrl)
