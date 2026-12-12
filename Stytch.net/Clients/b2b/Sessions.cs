@@ -492,11 +492,16 @@ namespace Stytch.net.Clients.B2B
         }
 
         // PolicyGetter is a shim class that forces the RBAC codegen'd class to implement IPolicyGetter
-        private class PolicyGetter : RBAC, Utility.IB2BPolicyGetter
+        private class PolicyGetter : RBAC, Utility.IB2BPolicyGetter, Utility.IPolicyCacheKey
         {
+            private readonly string _cacheKey;
+
             public PolicyGetter(HttpClient client, ClientConfig config) : base(client, config)
             {
+                _cacheKey = $"{client?.BaseAddress?.AbsoluteUri ?? config.Environment}|{config.ProjectId}";
             }
+
+            public string CacheKey => _cacheKey;
         }
 
         /// <summary>

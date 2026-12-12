@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
@@ -130,12 +132,32 @@ namespace Stytch.net
             return _cachedJwks;
         }
 
-        private static B2BRbacPolicy _cachedB2BRbacPolicy;
-        private static TimeSpan _b2bRbacRefreshInterval = TimeSpan.FromMinutes(5);
-        private static Timer _b2bRbacRefreshTimer;
-        private static IB2BPolicyGetter _b2bPolicyGetter;
-        private static readonly SemaphoreSlim _b2bRbacSemaphore = new SemaphoreSlim(1, 1);
-        private static volatile bool _b2bRbacRefreshInProgress;
+        internal interface IPolicyCacheKey
+        {
+            string CacheKey { get; }
+        }
+
+        internal static Func<DateTime> RbacUtcNowProvider = () => DateTime.UtcNow;
+
+        private static readonly TimeSpan _rbacRefreshInterval = TimeSpan.FromMinutes(5);
+
+        private static readonly RbacPolicyCache<IB2BPolicyGetter, B2BRbacPolicy> _b2bRbacCache =
+            new RbacPolicyCache<IB2BPolicyGetter, B2BRbacPolicy>(
+                async getter =>
+                {
+                    var policyRes = await getter.Policy(new B2BRBACPolicyRequest());
+                    return new B2BRbacPolicy(policyRes.Policy);
+                },
+                _rbacRefreshInterval);
+
+        private static readonly RbacPolicyCache<IPolicyGetter, RbacPolicy> _consumerRbacCache =
+            new RbacPolicyCache<IPolicyGetter, RbacPolicy>(
+                async getter =>
+                {
+                    var policyRes = await getter.Policy(new RBACPolicyRequest());
+                    return new RbacPolicy(policyRes.Policy);
+                },
+                _rbacRefreshInterval);
 
         public interface IB2BPolicyGetter
         {
@@ -145,93 +167,9 @@ namespace Stytch.net
         public static async Task<bool> AuthorizeRbacRoles(IB2BPolicyGetter policyGetter,
             AuthorizationParams authorizationParams)
         {
-            var policy = await GetB2BRbacPolicy(policyGetter);
+            var policy = await _b2bRbacCache.GetPolicyAsync(policyGetter);
             return policy.IsAuthorized(authorizationParams);
         }
-
-        private static async Task<B2BRbacPolicy> GetB2BRbacPolicy(IB2BPolicyGetter policyGetter)
-        {
-            if (_cachedB2BRbacPolicy == null)
-            {
-                await _b2bRbacSemaphore.WaitAsync();
-                try
-                {
-                    if (_cachedB2BRbacPolicy == null)
-                    {
-                        var policyRes = await policyGetter.Policy(new B2BRBACPolicyRequest());
-                        _cachedB2BRbacPolicy = new B2BRbacPolicy(policyRes.Policy);
-                        _b2bPolicyGetter = policyGetter;
-                        StartB2BRbacBackgroundRefresh();
-                    }
-                }
-                finally
-                {
-                    _b2bRbacSemaphore.Release();
-                }
-            }
-
-            return _cachedB2BRbacPolicy;
-        }
-
-        private static void StartB2BRbacBackgroundRefresh()
-        {
-            if (_b2bRbacRefreshTimer == null)
-            {
-                _b2bRbacRefreshTimer = new Timer(RefreshB2BRbacPolicyBackgroundSync,
-                    null, _b2bRbacRefreshInterval, _b2bRbacRefreshInterval);
-            }
-        }
-
-        private static void RefreshB2BRbacPolicyBackgroundSync(object state)
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await RefreshB2BRbacPolicyBackground();
-                }
-                catch
-                {
-                    // Silently handle exceptions in background refresh
-                }
-            });
-        }
-
-        private static async Task RefreshB2BRbacPolicyBackground()
-        {
-            if (_b2bPolicyGetter == null || _b2bRbacRefreshInProgress) return;
-
-            _b2bRbacRefreshInProgress = true;
-            try
-            {
-                var policyRes = await _b2bPolicyGetter.Policy(new B2BRBACPolicyRequest());
-
-                await _b2bRbacSemaphore.WaitAsync();
-                try
-                {
-                    _cachedB2BRbacPolicy = new B2BRbacPolicy(policyRes.Policy);
-                }
-                finally
-                {
-                    _b2bRbacSemaphore.Release();
-                }
-            }
-            catch
-            {
-                // Silently handle exceptions in background refresh
-            }
-            finally
-            {
-                _b2bRbacRefreshInProgress = false;
-            }
-        }
-
-        private static RbacPolicy _cachedRbacPolicy;
-        private static TimeSpan _rbacRefreshInterval = TimeSpan.FromMinutes(5);
-        private static Timer _rbacRefreshTimer;
-        private static IPolicyGetter _policyGetter;
-        private static readonly SemaphoreSlim _rbacSemaphore = new SemaphoreSlim(1, 1);
-        private static volatile bool _rbacRefreshInProgress;
 
         public interface IPolicyGetter
         {
@@ -241,84 +179,158 @@ namespace Stytch.net
         public static async Task<bool> AuthorizeRbacRoles(IPolicyGetter policyGetter,
             AuthorizationParams authorizationParams)
         {
-            var policy = await GetRbacPolicy(policyGetter);
+            var policy = await _consumerRbacCache.GetPolicyAsync(policyGetter);
             return policy.IsAuthorized(authorizationParams);
         }
 
-        private static async Task<RbacPolicy> GetRbacPolicy(IPolicyGetter policyGetter)
+        private sealed class RbacPolicyCache<TGetter, TPolicy>
+            where TGetter : class
+            where TPolicy : class
         {
-            if (_cachedRbacPolicy == null)
+            private sealed class CacheEntry
             {
-                await _rbacSemaphore.WaitAsync();
+                public TPolicy Policy;
+                public long LastFetchedTicks;
+                public TGetter LatestGetter;
+                public readonly SemaphoreSlim Semaphore = new SemaphoreSlim(1, 1);
+                public Timer RefreshTimer;
+                public int RefreshInProgress;
+            }
+
+            private readonly Func<TGetter, Task<TPolicy>> _fetchPolicy;
+            private readonly TimeSpan _refreshInterval;
+            private readonly ConcurrentDictionary<string, CacheEntry> _keyedEntries =
+                new ConcurrentDictionary<string, CacheEntry>(StringComparer.Ordinal);
+            private readonly ConditionalWeakTable<TGetter, CacheEntry> _unkeyedEntries =
+                new ConditionalWeakTable<TGetter, CacheEntry>();
+
+            public RbacPolicyCache(Func<TGetter, Task<TPolicy>> fetchPolicy, TimeSpan refreshInterval)
+            {
+                _fetchPolicy = fetchPolicy;
+                _refreshInterval = refreshInterval;
+            }
+
+            public async Task<TPolicy> GetPolicyAsync(TGetter policyGetter)
+            {
+                var keyed = policyGetter as IPolicyCacheKey;
+                var entry = keyed != null
+                    ? _keyedEntries.GetOrAdd(keyed.CacheKey, _ => new CacheEntry())
+                    : _unkeyedEntries.GetValue(policyGetter, _ => new CacheEntry());
+
+                Volatile.Write(ref entry.LatestGetter, policyGetter);
+
+                var nowTicks = RbacUtcNowProvider().Ticks;
+                var cached = Volatile.Read(ref entry.Policy);
+                if (cached != null && !IsExpired(entry, nowTicks))
+                {
+                    return cached;
+                }
+
+                await entry.Semaphore.WaitAsync();
                 try
                 {
-                    if (_cachedRbacPolicy == null)
+                    nowTicks = RbacUtcNowProvider().Ticks;
+                    cached = Volatile.Read(ref entry.Policy);
+                    if (cached != null && !IsExpired(entry, nowTicks))
                     {
-                        var policyRes = await policyGetter.Policy(new RBACPolicyRequest());
-                        _cachedRbacPolicy = new RbacPolicy(policyRes.Policy);
-                        _policyGetter = policyGetter;
-                        StartRbacBackgroundRefresh();
+                        return cached;
                     }
+
+                    var fresh = await _fetchPolicy(policyGetter);
+                    Volatile.Write(ref entry.Policy, fresh);
+                    Interlocked.Exchange(ref entry.LastFetchedTicks, RbacUtcNowProvider().Ticks);
+
+                    if (keyed != null)
+                    {
+                        EnsureBackgroundRefresh(entry);
+                    }
+
+                    return fresh;
                 }
                 finally
                 {
-                    _rbacSemaphore.Release();
+                    entry.Semaphore.Release();
                 }
             }
 
-            return _cachedRbacPolicy;
-        }
-
-        private static void StartRbacBackgroundRefresh()
-        {
-            if (_rbacRefreshTimer == null)
+            private bool IsExpired(CacheEntry entry, long nowTicks)
             {
-                _rbacRefreshTimer = new Timer(RefreshRbacPolicyBackgroundSync,
-                    null, _rbacRefreshInterval, _rbacRefreshInterval);
+                var lastFetchedTicks = Interlocked.Read(ref entry.LastFetchedTicks);
+                return nowTicks - lastFetchedTicks >= _refreshInterval.Ticks;
             }
-        }
 
-        private static void RefreshRbacPolicyBackgroundSync(object state)
-        {
-            _ = Task.Run(async () =>
+            private void EnsureBackgroundRefresh(CacheEntry entry)
             {
+                if (Volatile.Read(ref entry.RefreshTimer) != null)
+                {
+                    return;
+                }
+
+                var timer = new Timer(
+                    RefreshBackgroundSync,
+                    entry,
+                    _refreshInterval,
+                    _refreshInterval);
+
+                if (Interlocked.CompareExchange(ref entry.RefreshTimer, timer, null) != null)
+                {
+                    timer.Dispose();
+                }
+            }
+
+            private void RefreshBackgroundSync(object state)
+            {
+                var entry = (CacheEntry)state;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await RefreshBackgroundAsync(entry);
+                    }
+                    catch
+                    {
+                        // Silently handle exceptions in background refresh
+                    }
+                });
+            }
+
+            private async Task RefreshBackgroundAsync(CacheEntry entry)
+            {
+                var getter = Volatile.Read(ref entry.LatestGetter);
+                if (getter == null || Interlocked.CompareExchange(ref entry.RefreshInProgress, 1, 0) != 0)
+                {
+                    return;
+                }
+
                 try
                 {
-                    await RefreshRbacPolicyBackground();
+                    var fresh = await _fetchPolicy(getter);
+
+                    await entry.Semaphore.WaitAsync();
+                    try
+                    {
+                        Volatile.Write(ref entry.Policy, fresh);
+                        Interlocked.Exchange(ref entry.LastFetchedTicks, RbacUtcNowProvider().Ticks);
+                    }
+                    finally
+                    {
+                        entry.Semaphore.Release();
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Stop background polling after a scoped client is disposed; next live call refreshes on TTL expiry.
+                    var timer = Interlocked.Exchange(ref entry.RefreshTimer, null);
+                    timer?.Dispose();
                 }
                 catch
                 {
                     // Silently handle exceptions in background refresh
                 }
-            });
-        }
-
-        private static async Task RefreshRbacPolicyBackground()
-        {
-            if (_policyGetter == null || _rbacRefreshInProgress) return;
-
-            _rbacRefreshInProgress = true;
-            try
-            {
-                var policyRes = await _policyGetter.Policy(new RBACPolicyRequest());
-
-                await _rbacSemaphore.WaitAsync();
-                try
-                {
-                    _cachedRbacPolicy = new RbacPolicy(policyRes.Policy);
-                }
                 finally
                 {
-                    _rbacSemaphore.Release();
+                    Volatile.Write(ref entry.RefreshInProgress, 0);
                 }
-            }
-            catch
-            {
-                // Silently handle exceptions in background refresh
-            }
-            finally
-            {
-                _rbacRefreshInProgress = false;
             }
         }
     }
