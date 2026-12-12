@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http;
@@ -36,10 +37,30 @@ namespace Stytch.net
             return string.Join("&", queryString);
         }
 
-        private static JsonWebKeySet _cachedJwks;
-        private static string _cachedJwksUrl;
-        private static DateTime _jwksLastFetched;
-        private static TimeSpan _jwksRefreshInterval = TimeSpan.FromMinutes(15);
+        private sealed class JwksCacheEntry
+        {
+            public readonly JsonWebKeySet Jwks;
+            public readonly DateTime FetchedAtUtc;
+
+            public JwksCacheEntry(JsonWebKeySet jwks, DateTime fetchedAtUtc)
+            {
+                Jwks = jwks;
+                FetchedAtUtc = fetchedAtUtc;
+            }
+        }
+
+        private sealed class JwksCacheSlot
+        {
+            public readonly SemaphoreSlim Semaphore = new SemaphoreSlim(1, 1);
+            public JwksCacheEntry Current;
+        }
+
+        internal static Func<DateTime> JwksUtcNowProvider = () => DateTime.UtcNow;
+
+        private static readonly ConcurrentDictionary<string, JwksCacheSlot> _jwksCache =
+            new ConcurrentDictionary<string, JwksCacheSlot>(StringComparer.Ordinal);
+        private static readonly TimeSpan _jwksRefreshInterval = TimeSpan.FromMinutes(15);
+        private static readonly TimeSpan _jwksMinRefreshCooldown = TimeSpan.FromSeconds(30);
 
         private static string[] _jwtClaimKeysToRemove =
         {
@@ -63,7 +84,7 @@ namespace Stytch.net
         public static async Task<AuthenticateJwtResult> AuthenticateJwtLocal(HttpClient client, ClientConfig config,
             AuthenticateJwtParams requestParams)
         {
-            var jwks = await GetJwksFromUrl(client, config.JwksUri);
+            var jwksEntry = await GetJwksEntryFromUrl(client, config.JwksUri);
 
             // Build list of allowed issuers: default issuer and custom base URL (if provided)
             var allowedIssuers = new List<string> { $"stytch.com/{config.ProjectId}" };
@@ -75,7 +96,7 @@ namespace Stytch.net
 
             var validationParameters = new TokenValidationParameters
             {
-                IssuerSigningKeys = jwks.Keys,
+                IssuerSigningKeys = jwksEntry.Jwks.Keys,
                 ValidateIssuer = true,
                 ValidIssuers = allowedIssuers,
                 ValidateAudience = true,
@@ -88,6 +109,18 @@ namespace Stytch.net
 
             var tokenHandler = new JwtSecurityTokenHandler();
             var result = await tokenHandler.ValidateTokenAsync(requestParams.Jwt, validationParameters);
+            if (!result.IsValid &&
+                result.Exception is SecurityTokenSignatureKeyNotFoundException &&
+                !string.IsNullOrEmpty(config.JwksUri))
+            {
+                var refreshedEntry = await TryRefreshJwksAfterKeyMiss(client, config.JwksUri, jwksEntry);
+                if (refreshedEntry != null)
+                {
+                    validationParameters.IssuerSigningKeys = refreshedEntry.Jwks.Keys;
+                    result = await tokenHandler.ValidateTokenAsync(requestParams.Jwt, validationParameters);
+                }
+            }
+
             if (!result.IsValid)
             {
                 throw result.Exception;
@@ -117,17 +150,71 @@ namespace Stytch.net
             };
         }
 
-        private static async Task<JsonWebKeySet> GetJwksFromUrl(HttpClient client, string jwksUrl)
+        private static async Task<JwksCacheEntry> GetJwksEntryFromUrl(HttpClient client, string jwksUrl)
         {
-            if (_cachedJwks == null || _cachedJwksUrl != jwksUrl || DateTime.UtcNow - _jwksLastFetched > _jwksRefreshInterval)
+            if (string.IsNullOrEmpty(jwksUrl))
             {
                 string jwksJson = await client.GetStringAsync(jwksUrl);
-                _cachedJwks = new JsonWebKeySet(jwksJson);
-                _cachedJwksUrl = jwksUrl;
-                _jwksLastFetched = DateTime.UtcNow;
+                return new JwksCacheEntry(new JsonWebKeySet(jwksJson), JwksUtcNowProvider());
             }
 
-            return _cachedJwks;
+            var slot = _jwksCache.GetOrAdd(jwksUrl, _ => new JwksCacheSlot());
+            var entry = Volatile.Read(ref slot.Current);
+            if (entry != null && JwksUtcNowProvider() - entry.FetchedAtUtc <= _jwksRefreshInterval)
+            {
+                return entry;
+            }
+
+            await slot.Semaphore.WaitAsync();
+            try
+            {
+                entry = Volatile.Read(ref slot.Current);
+                if (entry != null && JwksUtcNowProvider() - entry.FetchedAtUtc <= _jwksRefreshInterval)
+                {
+                    return entry;
+                }
+
+                string jwksJson = await client.GetStringAsync(jwksUrl);
+                var fresh = new JwksCacheEntry(new JsonWebKeySet(jwksJson), JwksUtcNowProvider());
+                Volatile.Write(ref slot.Current, fresh);
+                return fresh;
+            }
+            finally
+            {
+                slot.Semaphore.Release();
+            }
+        }
+
+        private static async Task<JwksCacheEntry> TryRefreshJwksAfterKeyMiss(
+            HttpClient client,
+            string jwksUrl,
+            JwksCacheEntry staleEntry)
+        {
+            var slot = _jwksCache.GetOrAdd(jwksUrl, _ => new JwksCacheSlot());
+
+            await slot.Semaphore.WaitAsync();
+            try
+            {
+                var current = Volatile.Read(ref slot.Current);
+                if (current != null && !ReferenceEquals(current, staleEntry))
+                {
+                    return current;
+                }
+
+                if (current != null && JwksUtcNowProvider() - current.FetchedAtUtc < _jwksMinRefreshCooldown)
+                {
+                    return null;
+                }
+
+                string jwksJson = await client.GetStringAsync(jwksUrl);
+                var fresh = new JwksCacheEntry(new JsonWebKeySet(jwksJson), JwksUtcNowProvider());
+                Volatile.Write(ref slot.Current, fresh);
+                return fresh;
+            }
+            finally
+            {
+                slot.Semaphore.Release();
+            }
         }
 
         private static B2BRbacPolicy _cachedB2BRbacPolicy;
