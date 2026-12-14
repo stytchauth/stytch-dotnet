@@ -12,7 +12,9 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Lint
         run: dotnet format --verify-no-changes
@@ -21,12 +23,27 @@ jobs:
         run: dotnet build
 
       - name: Test
-        run: dotnet test
+        run: dotnet test --framework net8.0
         env:
           PROJECT_ID: ${{ secrets.PROJECT_ID }}
           PROJECT_SECRET: ${{ secrets.PROJECT_SECRET }}
           B2B_PROJECT_ID: ${{ secrets.B2B_PROJECT_ID }}
           B2B_PROJECT_SECRET: ${{ secrets.B2B_PROJECT_SECRET }}
 
+      - name: Unit tests (net10.0)
+        run: dotnet test Stytch.net.Tests --framework net10.0 --filter "Category!=Live"
+
       - name: Pack
         run: dotnet pack
+
+  # This image has .NET 10 and OpenSSL 3.5+, which ML-DSA-44 verification needs.
+  test-mldsa:
+    runs-on: ubuntu-latest-public
+    container: mcr.microsoft.com/dotnet/sdk:10.0-resolute
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unit tests
+        run: dotnet test Stytch.net.Tests --framework net10.0 --filter "Category!=Live"
+        env:
+          STYTCH_TEST_REQUIRE_MLDSA: "1"
