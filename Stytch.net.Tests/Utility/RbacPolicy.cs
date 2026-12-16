@@ -115,7 +115,7 @@ public class RbacPolicy
             Roles = new List<string>(roles)
         };
 
-        var result = await net.Utility.AuthorizeRbacRoles(new MockPolicyGetter(MockPolicy), authorizationParams);
+        var result = await net.Utility.AuthorizeRbacRoles(new B2BRbacPolicyCache(new MockPolicyGetter(MockPolicy)), authorizationParams);
 
         Assert.Equal(expected, result);
     }
