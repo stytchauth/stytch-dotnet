@@ -499,6 +499,15 @@ namespace Stytch.net.Clients.B2B
             }
         }
 
+        // One RBAC policy cache per Sessions instance, so each client only sees its own project's policy
+        private B2BRbacPolicyCache _policyCache;
+        private object _policyCacheLock;
+        private bool _policyCacheInitialized;
+
+        private B2BRbacPolicyCache PolicyCache => System.Threading.LazyInitializer.EnsureInitialized(ref _policyCache,
+            ref _policyCacheInitialized, ref _policyCacheLock,
+            () => new B2BRbacPolicyCache(new PolicyGetter(_httpClient, _config)));
+
         /// <summary>
         /// Parse a JWT and verify the signature locally (without calling /authenticate in the API).
         /// If an AuthorizationCheck param is passed in, RBAC authorization will be performed as well.
@@ -544,7 +553,7 @@ namespace Stytch.net.Clients.B2B
                         targetOrganizationId: request.AuthorizationCheck.OrganizationId);
                 }
 
-                var isAuthorized = await Utility.AuthorizeRbacRoles(new PolicyGetter(_httpClient, _config),
+                var isAuthorized = await Utility.AuthorizeRbacRoles(PolicyCache,
                     new AuthorizationParams
                     {
                         ResourceID = request.AuthorizationCheck.ResourceId,
