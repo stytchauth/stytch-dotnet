@@ -109,6 +109,20 @@ client.MagicLinks.Email.LoginOrSignup(new B2BMagicLinksEmailLoginOrSignupRequest
 }));
 ```
 
+## ML-DSA-44 JWTs
+
+Local JWT verification (the `AuthenticateJwtLocal` methods and `M2M.AuthenticateToken`) accepts tokens signed with RS256 or with ML-DSA-44, the post-quantum algorithm Stytch uses when a project turns on post-quantum signing. RS256 works on every supported runtime. ML-DSA-44 needs runtime support, which .NET reports as `System.Security.Cryptography.MLDsa.IsSupported`:
+
+| Runtime | RS256 | ML-DSA-44 |
+|---|---|---|
+| .NET 10+ on Linux with OpenSSL 3.5+ (for example the `mcr.microsoft.com/dotnet/sdk:10.0-resolute` and `10.0-alpine` images) | Yes | Yes |
+| .NET 10+ on Linux with an older OpenSSL (including the default `mcr.microsoft.com/dotnet/sdk:10.0` image, which has OpenSSL 3.0) | Yes | No |
+| .NET 8 on Linux, with any OpenSSL version | Yes | No |
+| macOS (tested on .NET 8) | Yes | No |
+| Windows, .NET 9, or .NET Framework | Yes | Not tested |
+
+Where ML-DSA-44 is not supported, verifying an ML-DSA-44 token throws `StytchMLDSAUnsupportedException` instead of a signature error. To keep verifying tokens locally on such a runtime, leave post-quantum signing off for the project.
+
 ## JSON dependencies
 This SDK has a dependency on `Newtonsoft.Json`. You may see some issues with JSON deserialization if your project is using `System.Text.Json`.
 

@@ -2,6 +2,7 @@ using Stytch.net.Clients;
 
 namespace Stytch.net.Tests.Clients;
 
+[Trait("Category", "Live")]
 public class TestBase
 {
     protected void AssertEqualTimestamps(DateTime? first, DateTime? second)

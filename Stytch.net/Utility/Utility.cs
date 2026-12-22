@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.IdentityModel.Tokens.Jwt;
+using System.Linq;
 using System.Net.Http;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.IdentityModel.Tokens;
 using Stytch.net.Clients;
+using Stytch.net.Exceptions;
 using Stytch.net.Models;
 
 namespace Stytch.net
@@ -63,6 +66,13 @@ namespace Stytch.net
         public static async Task<AuthenticateJwtResult> AuthenticateJwtLocal(HttpClient client, ClientConfig config,
             AuthenticateJwtParams requestParams)
         {
+            var tokenHandler = new JwtSecurityTokenHandler();
+            bool isMlDsa = ReadHeaderAlg(tokenHandler, requestParams.Jwt) == SecurityAlgorithms.MlDsa44;
+            if (isMlDsa && !MLDsa.IsSupported)
+            {
+                throw new StytchMLDSAUnsupportedException();
+            }
+
             var jwks = await GetJwksFromUrl(client, config.JwksUri);
 
             // Build list of allowed issuers: default issuer and custom base URL (if provided)
@@ -75,18 +85,21 @@ namespace Stytch.net
 
             var validationParameters = new TokenValidationParameters
             {
-                IssuerSigningKeys = jwks.Keys,
+                IssuerSigningKeys = isMlDsa
+                    ? jwks.Keys.Where(IsUsableMlDsa44Key).ToList()
+                    : jwks.Keys.Where(k => k.Kty == JsonWebAlgorithmsKeyTypes.RSA).ToList(),
+                // Otherwise IdentityModel ignores the kid and tries every key.
+                TryAllIssuerSigningKeys = false,
                 ValidateIssuer = true,
                 ValidIssuers = allowedIssuers,
                 ValidateAudience = true,
                 ValidAudience = config.ProjectId,
                 ValidateLifetime = true,
-                ValidAlgorithms = new[] { "RS256" },
+                ValidAlgorithms = new[] { isMlDsa ? SecurityAlgorithms.MlDsa44 : SecurityAlgorithms.RsaSha256 },
                 ClockSkew = requestParams.ClockSkew,
                 LifetimeValidator = requestParams.LifetimeValidator
             };
 
-            var tokenHandler = new JwtSecurityTokenHandler();
             var result = await tokenHandler.ValidateTokenAsync(requestParams.Jwt, validationParameters);
             if (!result.IsValid)
             {
@@ -115,6 +128,44 @@ namespace Stytch.net
                 Subject = subject,
                 CustomClaims = customClaims
             };
+        }
+
+        // A token that can't be read takes the RS256 path, which rejects it as before.
+        private static string ReadHeaderAlg(JwtSecurityTokenHandler tokenHandler, string jwt)
+        {
+            if (!tokenHandler.CanReadToken(jwt))
+            {
+                return null;
+            }
+
+            try
+            {
+                return tokenHandler.ReadJwtToken(jwt).Header.Alg;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private const int MlDsa44PublicKeyLength = 1312;
+
+        private static bool IsUsableMlDsa44Key(JsonWebKey key)
+        {
+            if (key.Kty != JsonWebAlgorithmsKeyTypes.Akp || key.Alg != SecurityAlgorithms.MlDsa44 ||
+                string.IsNullOrEmpty(key.Pub))
+            {
+                return false;
+            }
+
+            try
+            {
+                return Base64UrlEncoder.DecodeBytes(key.Pub).Length == MlDsa44PublicKeyLength;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
         }
 
         private static async Task<JsonWebKeySet> GetJwksFromUrl(HttpClient client, string jwksUrl)
